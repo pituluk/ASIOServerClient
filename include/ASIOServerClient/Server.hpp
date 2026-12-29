@@ -56,7 +56,7 @@ public:
 	size_t size();
 	char* data();
 	// Resets the header to an all-zero 28-byte buffer (size() is fixed at 28,
-	// so clear() must not shrink the underlying storage — that would make a
+	// so clear() must not shrink the underlying storage - that would make a
 	// subsequent read_proxy_header()/decode_header() read out of bounds).
 	void clear();
 	proxyHeaderParseStatus decode_header();
@@ -302,7 +302,7 @@ protected:
 // Threading / lifetime model (applies to TCPServer and UDPServer alike):
 //
 // Neither server owns an io_context, a work guard or any threads. Both take
-// an external asio::io_context& — normally one owned by a ThreadPool
+// an external asio::io_context& - normally one owned by a ThreadPool
 // (ThreadPool.hpp), which supplies the work guard and the run-loop threads:
 //
 //   ThreadPool pool(4);                          // context + work guard + threads
@@ -314,7 +314,7 @@ protected:
 //   pool.stop();                                 // release work, stop, join threads
 //
 // Rules:
-//  1. The io_context must be kept alive while the servers are idle — a
+//  1. The io_context must be kept alive while the servers are idle - a
 //     ThreadPool's work guard does this. If you run the context yourself,
 //     install asio::make_work_guard(io_context); a pending accept/receive
 //     alone does not keep io_context::run() from returning.
@@ -326,7 +326,7 @@ protected:
 //     context is already stopped, stop() takes a non-blocking path, so
 //     destruction after io_context.stop() is also safe.)
 struct TCPServerConfig {
-	// nullptr (default) → plain TCP ConnectionFactory.
+	// nullptr (default) -> plain TCP ConnectionFactory.
 	std::unique_ptr<ConnectionFactory> factory;
 	// Read a PROXY protocol v2 header from each accepted socket before use.
 	bool useProxyProtocol = false;
@@ -408,7 +408,7 @@ public:
 	// thread: the send is posted onto the server's io_context and the buffer
 	// is kept alive by the completion handler. (The previous signature took a
 	// non-const lvalue reference that was moved out from under the pending
-	// buffer — undefined behavior.)
+	// buffer - undefined behavior.)
 	void send(const asio::ip::udp::endpoint& to, std::vector<std::uint8_t> data);
 	// Renamed from addHandler() for symmetry with TCPServer's addXHandler()
 	// naming.
