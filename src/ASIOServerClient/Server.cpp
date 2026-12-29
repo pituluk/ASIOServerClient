@@ -219,14 +219,22 @@ void TCPServer::do_accept() {
 	asio::post(serverStrand, [this] {
 		acceptor.async_accept(
 			[this](std::error_code ec, asio::ip::tcp::socket socket) {
-				if (!ec) {
-					socket.lowest_layer().set_option(asio::ip::tcp::no_delay(true));
-					asio::ip::address ip = socket.remote_endpoint().address();
-					asio::ip::address realIP;
-					if (!proxied) {
-					realIP = ip;
+				if (ec == asio::error::operation_aborted) {
+					// The acceptor was closed (stop()/destructor); do not
+					// re-arm, otherwise a closed acceptor would complete
+					// immediately with operation_aborted in a busy loop.
+					return;
 				}
-				else {
+				if (ec) {
+					onError(ec, "Accept failed", nullptr, &socket);
+					do_accept();
+					return;
+				}
+				socket.lowest_layer().set_option(asio::ip::tcp::no_delay(true));
+				asio::ip::address ip = socket.remote_endpoint().address();
+				asio::ip::address realIP;
+				bool accepted = true;
+				if (proxied) {
 					proxyHeader proxyheader;
 					proxyHeader::read_proxy_header(&socket, proxyheader);
 					auto status = proxyheader.decode_header();
@@ -234,26 +242,30 @@ void TCPServer::do_accept() {
 						realIP = asio::ip::make_address_v4(proxyheader.src_addr);
 					}
 					else {
+						// Reject this client (its socket closes with `socket`
+						// below) but keep accepting: do NOT return early, or
+						// one bad header would kill the accept loop.
 						onError(std::make_error_code(std::errc::invalid_argument), "Proxy header failed " + std::to_string(static_cast<int>(status)), nullptr, &socket);
-						return;
+						accepted = false;
 					}
 				}
-				ConnectionPtr conn = connectionFactory->create(std::move(socket), context_, ip, realIP);
-				conn->onErrorCb = [this, conn](std::error_code ec, std::string_view message) {this->onError(ec, message, conn); };
-				conn->onDisconnectCb = [this, conn]() {this->onDisconnect(conn); };
-				bool allowed = join(conn);
-				if (allowed) {
-					conn->start();
-				}
 				else {
-					onError(std::make_error_code(std::errc::permission_denied), "Connection not allowed", conn, nullptr);
-					conn->shutdown();
+					realIP = ip;
 				}
-			}
-			else {
-				onError(ec, "Accept failed", nullptr, &socket);
-			}
-			do_accept();
+				if (accepted) {
+					ConnectionPtr conn = connectionFactory->create(std::move(socket), context_, ip, realIP);
+					conn->onErrorCb = [this, conn](std::error_code ec, std::string_view message) {this->onError(ec, message, conn); };
+					conn->onDisconnectCb = [this, conn]() {this->onDisconnect(conn); };
+					bool allowed = join(conn);
+					if (allowed) {
+						conn->start();
+					}
+					else {
+						onError(std::make_error_code(std::errc::permission_denied), "Connection not allowed", conn, nullptr);
+						conn->shutdown();
+					}
+				}
+				do_accept();
 			});
 		});
 }
@@ -297,7 +309,7 @@ void UDPServer::send(const asio::ip::udp::endpoint& to, std::vector<std::uint8_t
 	// asio::buffer() references that storage, which stays valid for the whole
 	// operation. (The previous implementation built a buffer over the caller's
 	// vector and then moved that same vector into the handler capture,
-	// dangling the buffer — undefined behavior.)
+	// dangling the buffer - undefined behavior.)
 	asio::post(context_, [this, to, payload = std::make_shared<std::vector<std::uint8_t>>(std::move(data))]() {
 		socket.async_send_to(asio::buffer(*payload), to, [payload](std::error_code /*ec*/, std::size_t /*bytes_sent*/) {
 			// `payload` is released here, after the operation has completed.

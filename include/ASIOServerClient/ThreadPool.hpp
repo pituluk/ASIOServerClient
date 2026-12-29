@@ -4,11 +4,11 @@
 #ifndef ASIOSERVERCLIENT_THREADPOOL_HPP
 #define ASIOSERVERCLIENT_THREADPOOL_HPP
 #include <asio.hpp>
-#include <cassert>
 #include <cstddef>
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -32,7 +32,7 @@
 // exception escapes io_context::run() on whichever pool thread was running
 // it; each pool thread catches it and forwards the std::exception_ptr to the
 // sink installed with setErrorHandler(). ASIO does not tell the pool *which*
-// handler threw, so per-server attribution is not possible at this level —
+// handler threw, so per-server attribution is not possible at this level -
 // that is why TCPServer/UDPServer wrap their user-callback invocations in
 // try/catch and route those exceptions to the originating server's own error
 // path. The pool handler is the last-resort safety net for anything else.
@@ -49,7 +49,11 @@ class ThreadPool {
 public:
 	explicit ThreadPool(std::size_t threads = 1)
 		: workGuard_(context_.get_executor()), threads_(threads) {
-		assert(threads > 0);
+		// Throw rather than assert: in NDEBUG builds an assert vanishes and
+		// threads == 0 would silently create a pool that never runs anything.
+		if (threads == 0) {
+			throw std::invalid_argument("ThreadPool: thread count must be greater than zero");
+		}
 		for (std::size_t i = 0; i < threads_; ++i) {
 			workers_.emplace_back([this] { runLoop(); });
 		}
