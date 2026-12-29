@@ -5,12 +5,12 @@
 # Build notes:
 #  * ASIO is fetched standalone from chriskohlhoff/asio (Boost Software
 #    License 1.0). Upstream ASIO ships no CMake target, so only its include
-#    directory is consumed here — see README_CMake.md.
+#    directory is consumed here - see README_CMake.md.
 #  * OpenSSL is optional (ASIOSERVERCLIENT_ENABLE_SSL); when found it links
 #    OpenSSL::SSL/OpenSSL::Crypto and defines ASIOSERVERCLIENT_HAVE_OPENSSL.
 
 cmake_minimum_required(VERSION 3.16)
-project(ASIOServerClient VERSION 0.1.0 LANGUAGES CXX)
+project(ASIOServerClient VERSION 2.0.0 LANGUAGES CXX)
 
 option(BUILD_EXAMPLE "Build example client" OFF)
 option(ASIOSERVERCLIENT_ENABLE_SSL "Enable SSL support" ON)
@@ -32,6 +32,11 @@ file(GLOB ASIOSERVER_SOURCES CONFIGURE_DEPENDS
 )
 
 add_library(ASIOServerClient ${ASIOSERVER_SOURCES})
+
+set_target_properties(ASIOServerClient PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+)
 
 # Provide a namespaced alias so FetchContent consumers can link using
 # `ASIOServerClient::ASIOServerClient`.
