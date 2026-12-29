@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 pituluk (lukasz@pitu.me) and contributors
+// See LICENSE.md for the full GNU General Public License v3.0 text.
 #ifndef ASIOSERVERCLIENT_CLIENT_HPP
 #define ASIOSERVERCLIENT_CLIENT_HPP
 #include <algorithm>

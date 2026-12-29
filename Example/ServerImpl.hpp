@@ -13,7 +13,7 @@ class PacketHandlerDispatcher;
 class UserConnection : public TCPConnection
 {
 public:
-    UserConnection(std::uint64_t id, asio::ip::tcp::socket socket, asio::io_context& io_context, asio::ip::address ip, asio::ip::address realIP, PacketHandlerDispatcher* dispatcher) : id(id), dispatcher(dispatcher), TCPConnection(std::move(socket), io_context, ip, realIP)
+    UserConnection(std::uint64_t id, asio::ip::tcp::socket socket, asio::io_context& io_context, asio::ip::address ip, asio::ip::address realIP, PacketHandlerDispatcher* dispatcher) : TCPConnection(std::move(socket), io_context, ip, realIP), id(id), dispatcher(dispatcher)
     {
         this->lowest_layer().set_option(asio::ip::tcp::no_delay(true));
     }

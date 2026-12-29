@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 pituluk (lukasz@pitu.me) and contributors
+// See LICENSE.md for the full GNU General Public License v3.0 text.
+// Derived work: based on Binary-Reader-Writer by m-byte918
+// (https://github.com/m-byte918/Binary-Reader-Writer), redistributed here
+// under the project's GPL-3.0-or-later terms.
 #ifndef ASIOSERVERCLIENT_BUFFER_HPP
 #define ASIOSERVERCLIENT_BUFFER_HPP
 //original by m-byte918 https://github.com/m-byte918/Binary-Reader-Writer

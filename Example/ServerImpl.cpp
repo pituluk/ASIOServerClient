@@ -81,8 +81,7 @@ private:
             SMessage returnPacket;
             returnPacket.write(connection->id, connection->name, packet.message); //should verify message but its only example code
             {
-                std::lock_guard lock(owner->conGuard);
-                for (auto& lconn : owner->connections)
+                for (auto& lconn : owner->getConnections())
                 {
                     auto conn = std::static_pointer_cast<UserConnection>(lconn);
                     if (conn->loggedIn)
@@ -110,8 +109,7 @@ private:
         SLogin packet(std::move(data));
         LOGIN_RESULT result = LOGIN_RESULT::SUCCESS;
         {
-            std::lock_guard lock(owner->conGuard);
-            for (auto& lconn : owner->connections)
+            for (auto& lconn : owner->getConnections())
             {
                 auto conn = std::static_pointer_cast<UserConnection>(lconn);
                 if (conn->name == packet.login)
@@ -137,8 +135,7 @@ private:
         SMessage welcomePacket;
         welcomePacket.write(connection->id, connection->name, "has joined.");
         {
-            std::lock_guard lock(owner->conGuard);
-            for (auto& lconn : owner->connections)
+            for (auto& lconn : owner->getConnections())
             {
                 auto conn = std::static_pointer_cast<UserConnection>(lconn);
                 if (conn->loggedIn)
@@ -187,8 +184,7 @@ void Server::onDisconnect(UserConnectionP connection) {
         SMessage packet;
         packet.write(connection->id, connection->name, "has left.");
         {
-            std::lock_guard lock(conGuard);
-            for (auto& lconn : connections)
+            for (auto& lconn : getConnections())
             {
                 auto conn = std::static_pointer_cast<UserConnection>(lconn);
                 if (conn->loggedIn)

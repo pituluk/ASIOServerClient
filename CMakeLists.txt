@@ -1,3 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 pituluk (lukasz@pitu.me) and contributors
+# See LICENSE.md for the full GNU General Public License v3.0 text.
+#
+# Build notes:
+#  * ASIO is fetched standalone from chriskohlhoff/asio (Boost Software
+#    License 1.0). Upstream ASIO ships no CMake target, so only its include
+#    directory is consumed here — see README_CMake.md.
+#  * OpenSSL is optional (ASIOSERVERCLIENT_ENABLE_SSL); when found it links
+#    OpenSSL::SSL/OpenSSL::Crypto and defines ASIOSERVERCLIENT_HAVE_OPENSSL.
+
 cmake_minimum_required(VERSION 3.16)
 project(ASIOServerClient VERSION 0.1.0 LANGUAGES CXX)
 

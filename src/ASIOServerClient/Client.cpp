@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 pituluk (lukasz@pitu.me) and contributors
+// See LICENSE.md for the full GNU General Public License v3.0 text.
 #include <ASIOServerClient/Client.hpp>
 #ifdef ASIOSERVERCLIENT_HAVE_OPENSSL
 TCPClient::TCPClient(asio::io_context& io_context, asio::ssl::context& ssl_context) try : strand(io_context), resolver_(io_context), use_ssl_(true), socket_(SslSocket(strand.context(), ssl_context))
@@ -9,7 +12,7 @@ catch (const asio::error_code& er)
 }
 #endif
 
-TCPClient::TCPClient(asio::io_context& io_context) : strand(io_context), resolver_(io_context), socket_(PlainSocket(io_context)), use_ssl_(false)
+TCPClient::TCPClient(asio::io_context& io_context) : strand(io_context), resolver_(io_context), use_ssl_(false), socket_(PlainSocket(io_context))
 {
 }
 

@@ -16,7 +16,7 @@ int main()
 	std::cout << "[TCP] Running on " << server.ip << ":" << server.port << std::endl;
 
 	UDPServer server2(asio::ip::make_address("0.0.0.0"), 7777, 8);
-	server2.addHandler(udpOnData);
+	server2.addDataHandler(udpOnData);
 	std::cout << "[UDP] Running on " << server2.ip << ":" << server2.port << std::endl;
 	while (running == true)
 	{
