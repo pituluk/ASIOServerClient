@@ -22,7 +22,8 @@ Build instructions live in [README_CMake.md](README_CMake.md).
 
 ```
 CMakeLists.txt                  Library build (FetchContent for ASIO, optional OpenSSL)
-include/ASIOServerClient/       Public headers: Server.hpp, Client.hpp, Buffer.hpp
+include/ASIOServerClient/       Public headers: Server.hpp, Client.hpp, Buffer.hpp,
+                                ThreadPool.hpp
 src/ASIOServerClient/           Implementations
 Example/                        Chat server/client example (FTXUI GUI), packets
 LICENSE.md                      GNU GPL v3.0 (or later) + third-party boundaries
@@ -32,10 +33,10 @@ LICENSE.md                      GNU GPL v3.0 (or later) + third-party boundaries
 
 ```
                 +----------------------------------+
-                |        asio::io_context          |  <- owned by the server
-                |   (or shared by N servers)       |     (self-owning mode), or
-                +----------------------------------+     owned by the caller
-                   ^            ^          ^             (shared mode)
+                |        asio::io_context          |  <- owned by ThreadPool
+                |   (shared by N servers)          |     (or by the caller)
+                +----------------------------------+
+                   ^            ^          ^
                    |            |          |
              async_accept   async_receive_from   per-connection
                    |            |               async_read_some /
@@ -55,90 +56,104 @@ LICENSE.md                      GNU GPL v3.0 (or later) + third-party boundaries
   posts the send onto the context and keeps the payload alive through the
   completion handler, so it is safe from any thread.
 * **Client** — `TCPClient` has always used the caller-owns-the-context model;
-  the servers' new shared mode mirrors it.
+  the servers use the same model now.
 
 ## Threading and lifetime rules
 
-Both servers support two modes with strictly separated ownership:
+Servers own **no** context, work guard or threads. They attach to an external
+`asio::io_context&`, normally supplied by `ThreadPool`
+(`include/ASIOServerClient/ThreadPool.hpp`), which owns the context, a work
+guard that keeps `io_context::run()` alive, and the run-loop threads:
 
-| | Self-owning mode | Shared mode |
-|---|---|---|
-| Constructor | `TCPServer(ip, port[, factory, threads, useProxy])` / `UDPServer(ip, port[, threads])` | `TCPServer(io_context&, ip, port[, factory, useProxy])` / `UDPServer(io_context&, ip, port)` |
-| `asio::io_context` | Created by the server | Provided by the caller |
-| Threads | Spawned by `start()` (TCP) / constructor (UDP) | None — the caller runs the context |
-| Work guard | Engaged (keeps `run()` alive) | None installed (caller's `run()` can return) |
-| `stop()` / destructor | Stops the context, joins the threads | Never touches the caller's context |
+```
+ThreadPool ──owns──> asio::io_context + work guard + N runner threads
+   │
+   ├── TCPServer(io_context&, …)   ──acceptor, connections, serverStrand
+   └── UDPServer(io_context&, …)   ──socket
+```
 
-**Shared-mode shutdown contract** (read this before sharing a context):
+Rules:
 
-1. The caller must call `io_context.run()` on at least one thread.
-2. Graceful shutdown: call `server.stop()` **while the context is running**,
-   then `io_context.stop()`, let `run()` return / join the threads, and only
-   then destroy the servers. Pending completion handlers capture `this`, so a
-   server must not be destroyed while its context is live.
-3. The servers never call `run()`, `stop()` or `join()` on a caller-owned
-   context — that is exclusively the caller's responsibility.
-4. Edge case: calling `stop()` on a context that was never run would block
-   forever (the graceful path dispatches and waits). If you never run the
-   context, call `io_context.stop()` first — `stop()` then takes a
-   non-blocking path.
+1. The context must be kept alive while the servers are idle — the pool's
+   work guard does this. If you run the context yourself, install
+   `asio::make_work_guard(io_context)`; a pending accept/receive alone does
+   not keep `io_context::run()` from returning.
+2. `TCPServer::start()` only schedules the first accept; `stop()` (and the
+   destructors) manage the server's own resources only. The servers never
+   call `run()`, `stop()` or `join()` on your context, and never stop it —
+   that is the pool's (or your) job.
+3. Shutdown order: `server.stop()` first (while the context runs), then
+   `pool.stop()` (releases the work guard, stops the context, joins the
+   threads), then destroy the servers. Destroying a server *after* the
+   context is stopped is also safe: `stop()` detects `context.stopped()` and
+   takes a non-blocking path.
+4. Exceptions: ASIO delivers errors as `std::error_code`; handlers that throw
+   are caught per-server and routed to that server's error path (see below).
+   Anything that still escapes `io_context::run()` is caught by the pool and
+   forwarded to `ThreadPool::setErrorHandler()`.
 
-## Running multiple servers on one `asio::io_context`
+## Running multiple servers on one `ThreadPool`
 
 ```cpp
 #include <ASIOServerClient/Server.hpp>
+#include <ASIOServerClient/ThreadPool.hpp>
 
 int main() {
-    asio::io_context io_context;                 // one context, shared below
+    ThreadPool pool(4);                          // context + work guard + 4 threads
 
-    TCPServer tcp(io_context, asio::ip::make_address("0.0.0.0"), 7777);
+    TCPServer tcp(pool.getIoContext(), asio::ip::make_address("0.0.0.0"), 7777,
+                  TCPServerConfig{ .useProxyProtocol = true });
     tcp.addConnectHandler([](std::shared_ptr<IConnection>) { return true; });
-    tcp.start();                                 // no threads spawned in shared mode
+    tcp.start();
 
-    UDPServer udp(io_context, asio::ip::make_address("0.0.0.0"), 7778);
+    UDPServer udp(pool.getIoContext(), asio::ip::make_address("0.0.0.0"), 7778);
     udp.addDataHandler([](UDPServer& s, const asio::ip::udp::endpoint& from,
                           const std::vector<std::uint8_t>& data) {
         s.send(from, data);                      // echo (thread-safe)
     });
 
-    std::vector<std::thread> pool;
-    for (int i = 0; i < 2; ++i)
-        pool.emplace_back([&io_context] { io_context.run(); });
-
     // ... serve ...
 
     tcp.stop();                                  // 1. graceful server shutdown
-    udp.stop();                                  //    (context still running)
-    io_context.stop();                           // 2. stop the shared context
-    for (auto& t : pool) t.join();               // 3. let run() return
-    // 4. now (and only now) destroy the servers
+    udp.stop();
+    pool.stop();                                 // 2. release work, stop, join threads
+    // 3. servers destroyed at scope end
 }
 ```
 
-`Example/ServerImpl.*` shows a derived `TCPServer` with a custom
-`ConnectionFactory`; it can be switched to shared mode by forwarding an
-`asio::io_context&` to the new `TCPServer` constructor.
+`Example/TestServer.cpp` is a complete runnable version (chat server + UDP
+echo on one pool); `Example/ServerImpl.*` shows a derived `TCPServer` with a
+custom `ConnectionFactory`.
 
 ## Public API and visibility notes
 
 Deliberate design decisions from the `TCPServer`/`UDPServer` consistency
-audit:
+audit and the `ThreadPool` redesign:
 
-* **The `io_context` is now private in both servers, with a public read
-  accessor.** Previously `TCPServer::context` was a *public* member while
-  `UDPServer::context` was *private* — an inconsistency that became a
-  correctness problem with shared mode, where the context may not belong to
-  the server at all. Exposing the raw member would imply an ownership the
-  server does not have. Both classes now expose:
-  * `asio::io_context& getIoContext()` — the context in use (owned or borrowed).
-  * `std::vector<std::shared_ptr<IConnection>> TCPServer::getConnections()` —
-    thread-safe snapshot replacing the former public `connections` member and
-    manual `conGuard` locking.
-* **`threadPool`, `conGuard`, `connections`, `threads` are private** on both
-  servers (implementation detail of self-owning mode; they do not exist in
-  shared mode). `running`, `ip`, `port` and `endpoint` remain public;
-  `endpoint` is now actually initialized (it used to be left
-  default-constructed).
+* **Servers never own a context.** There is exactly one constructor shape per
+  server, taking `asio::io_context&` first; `ThreadPool` supplies the
+  context, work guard and threads. The former self-owning constructors
+  (thread-count based) are **removed** — a breaking change that makes
+  ownership unambiguous.
+* **Constructor options use a config struct.** `TCPServer` takes
+  `TCPServerConfig{ .factory = …, .useProxyProtocol = … }` (both optional,
+  C++20 designated initializers), so enabling the PROXY protocol no longer
+  requires passing a factory or a thread count:
+  `TCPServer(io, ip, port, TCPServerConfig{.useProxyProtocol = true})`.
+* **The `io_context` is private in both servers**, exposed only via
+  `getIoContext()`. Previously `TCPServer::context` was a *public* member
+  while `UDPServer::context` was *private*; since the server never owns the
+  context now, a raw public member would imply an ownership it does not have.
+* **`threadPool`, `conGuard`, `connections`, `threads`, `workGuard` no longer
+  exist on the servers** (threads/work guard live in `ThreadPool`). `running`,
+  `ip`, `port` and `endpoint` remain public; `endpoint` is properly
+  initialized. `TCPServer::getConnections()` provides a locked snapshot of the
+  connection list.
+* **User callbacks are exception-contained.** `onConnect`/`onDisconnect`
+  handler exceptions are routed to the originating server's `onError`;
+  `onError`/UDP handler exceptions go to stderr (no recursion). Handlers are
+  invoked outside `handlerGuard`, so a handler may call `addXHandler()`/
+  `stop()` without deadlocking.
 * **`UDPServer` gained `stop()` and a `const endpoint` member** for symmetry
   with `TCPServer`. It still has no `start()` — a UDP server is
   connectionless and starts receiving on construction.
@@ -148,11 +163,10 @@ audit:
   reference that was moved out from under the pending buffer — undefined
   behavior). Existing call sites passing an lvalue still compile (a copy is
   made); passing a temporary or `std::move` is now preferred.
-* **The protected default constructor `TCPServer::TCPServer()` was removed**
-  (it cannot coexist with the reference member introduced for shared mode).
-  Derive via one of the public constructors instead.
+* **The protected default constructor `TCPServer::TCPServer()` was removed.**
+  Derive via the public constructor instead.
 * Known remaining asymmetry: `TCPServer` has error handlers
-  (`addErrorHandler`), `UDPServer` does not yet report receive/send errors.
+  (`addErrorHandler`), `UDPServer` reports handler exceptions to stderr only.
 
 ## License
 

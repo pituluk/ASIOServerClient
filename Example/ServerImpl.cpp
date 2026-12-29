@@ -150,7 +150,8 @@ private:
 
 
 
-Server::Server(const asio::ip::address& ip_, unsigned short port_, std::size_t threads_, bool useProxy_) : TCPServer(ip_, port_, std::make_unique<UserConnectionFactory>(&dispatcher), threads_, useProxy_) {
+Server::Server(asio::io_context& io_context, const asio::ip::address& ip_, unsigned short port_, bool useProxy_)
+    : TCPServer(io_context, ip_, port_, TCPServerConfig{ .factory = std::make_unique<UserConnectionFactory>(&dispatcher), .useProxyProtocol = useProxy_ }) {
     addErrorHandler([this](std::error_code ec, std::string_view message, IConnectionP connection, asio::ip::tcp::socket* socket) -> bool {return this->onError(ec, message, std::move(std::static_pointer_cast<UserConnection>(connection)), socket); });
     addConnectHandler([this](IConnectionP connection) -> bool {return this->onConnect(std::move(std::static_pointer_cast<UserConnection>(connection))); });
     addDisconnectHandler([this](IConnectionP connection) {this->onDisconnect(std::move(std::static_pointer_cast<UserConnection>(connection))); });

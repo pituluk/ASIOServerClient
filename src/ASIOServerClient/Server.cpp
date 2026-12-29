@@ -40,51 +40,22 @@ proxyHeaderParseStatus proxyHeader::decode_header() {
 }
 
 
-// Self-owning mode: the server creates its io_context; start() runs it on
-// `threads_` background threads; stop()/the destructor stop and join them.
-TCPServer::TCPServer(const asio::ip::address& ip_, unsigned short port_, std::unique_ptr<ConnectionFactory> factory, std::size_t threads_, bool useProxy)
-	: ip(ip_), port(port_), endpoint(ip_, port_), connectionFactory(std::move(factory)),
-	  ownedContext(std::make_unique<asio::io_context>()), context(*ownedContext),
-	  workGuard(asio::make_work_guard(context)), serverStrand(context), acceptor(context, endpoint),
-	  proxied(useProxy), threads(threads_)
+// Attaches to a caller-owned io_context (normally from a ThreadPool). The
+// server never runs, stops or joins it and spawns no threads; see Server.hpp
+// for the threading model.
+TCPServer::TCPServer(asio::io_context& io_context_, const asio::ip::address& ip_, unsigned short port_, TCPServerConfig config)
+	: ip(ip_), port(port_), endpoint(ip_, port_),
+	  connectionFactory(config.factory ? std::move(config.factory) : std::make_unique<ConnectionFactory>()),
+	  context_(io_context_), serverStrand(context_), acceptor(context_, endpoint), proxied(config.useProxyProtocol)
 {
-	if (!connectionFactory)
-	{
-		throw std::runtime_error("Factory is required.");
-	}
-	assert(threads_ > 0);
-}
-
-// Shared mode: the caller owns the io_context. We only attach to it; we never
-// run, stop or join it, spawn no threads, and install no work guard (so the
-// caller's run() can still return when idle). See Server.hpp for the
-// shutdown contract.
-TCPServer::TCPServer(asio::io_context& io_context_, const asio::ip::address& ip_, unsigned short port_, std::unique_ptr<ConnectionFactory> factory, bool useProxy)
-	: ip(ip_), port(port_), endpoint(ip_, port_), connectionFactory(std::move(factory)),
-	  context(io_context_), serverStrand(context), acceptor(context, endpoint), proxied(useProxy)
-{
-	if (!connectionFactory)
-	{
-		throw std::runtime_error("Factory is required.");
-	}
 }
 
 TCPServer::~TCPServer() {
-	// In shared mode the documented contract is that the caller stops the
-	// context (and thereby prevents any pending handler from firing) before
-	// destroying the server; if it is still running, stop() below performs the
-	// graceful shutdown synchronously. If the context was already stopped,
-	// stop() takes its non-blocking path.
+	// If the context is still running, stop() performs the graceful shutdown
+	// synchronously; if it was already stopped, stop() takes its non-blocking
+	// path. Either way the caller's io_context itself is never touched.
 	if (running) {
 		stop();
-	}
-	if (ownedContext) {
-		// Self-owning mode only: join the threads we spawned.
-		for (auto& thread : threadPool) {
-			if (thread.joinable()) {
-				thread.join();
-			}
-		}
 	}
 	running = false;
 	running.notify_all();
@@ -96,30 +67,8 @@ void TCPServer::start()
 	{
 		return;
 	}
-	if (ownedContext) {
-		// Self-owning mode: run the context on our own threads. In shared mode
-		// the caller runs the context — we must not spawn threads or touch it.
-		for (std::size_t i = 0; i < threads; i++) {
-			threadPool.emplace_back([this]() {
-				try
-				{
-					this->context.run();
-				}
-				catch (const std::system_error& ex)
-				{
-					onError(ex.code(), std::string("context.run(): ") + ex.what());
-				}
-				catch (const std::exception& ex)
-				{
-					onError(std::make_error_code(std::errc::interrupted), std::string("context.run(): ") + ex.what());
-				}
-				catch (...)
-				{
-					onError(std::make_error_code(std::errc::invalid_argument), "Unknown error from context.run()");
-				}
-				});
-		}
-	}
+	// The context is run by the caller (e.g. a ThreadPool); we only schedule
+	// the first accept.
 	do_accept();
 	running = true;
 }
@@ -135,11 +84,11 @@ void TCPServer::stop() {
 			connection->shutdown();
 		}
 	}
-	if (context.stopped()) {
-		// The io_context is no longer running (shared-mode caller already
-		// stopped it, or it never ran): the blocking dispatch below would
-		// deadlock, and no handler can be running concurrently, so close the
-		// acceptor directly from this thread.
+	if (context_.stopped()) {
+		// The io_context is no longer running (the caller already stopped it,
+		// or it never ran): the blocking dispatch below would deadlock, and
+		// no handler can be running concurrently, so close the acceptor
+		// directly from this thread.
 		std::error_code ec;
 		acceptor.close(ec);
 	}
@@ -147,11 +96,6 @@ void TCPServer::stop() {
 		std::promise<void> shutdownDone;
 		asio::dispatch(serverStrand, [this, &shutdownDone] {
 			acceptor.close();
-			workGuard.reset();
-			if (ownedContext) {
-				// Self-owning mode only: never stop a caller-owned context.
-				context.stop();
-			}
 			shutdownDone.set_value();
 			});
 		shutdownDone.get_future().wait();
@@ -199,30 +143,75 @@ void TCPServer::addDisconnectHandler(std::function<void(ConnectionPtr)> disconne
 	callbacks.onDisconnect.push_back(disconnectCallback);
 }
 
+// The dispatch helpers below copy the handler list under the lock and invoke
+// the handlers outside of it, so a handler may safely call addXHandler() (or
+// even stop()) without deadlocking on handlerGuard. Each invocation is also
+// wrapped in try/catch: a user callback that throws is contained and routed
+// to this server's error path instead of escaping into io_context::run()
+// (where the ThreadPool could no longer attribute it to us).
+
 bool TCPServer::onError(std::error_code ec, std::string_view message, ConnectionPtr connection, asio::ip::tcp::socket* socket) {
-	std::shared_lock lock(handlerGuard);
+	std::vector<std::function<bool(std::error_code, std::string_view, ConnectionPtr, asio::ip::tcp::socket*)>> handlers;
+	{
+		std::shared_lock lock(handlerGuard);
+		handlers = callbacks.onError;
+	}
 	bool ret = true;
-	for (const auto& callback : callbacks.onError) {
-		if (!callback(ec, message, connection, socket)) {
-			ret = false;
+	for (const auto& callback : handlers) {
+		try {
+			if (!callback(ec, message, connection, socket)) {
+				ret = false;
+			}
+		}
+		catch (const std::exception& e) {
+			// An error handler threw; report to stderr instead of recursing
+			// back into onError().
+			std::cerr << "[ASIOServerClient] error handler threw: " << e.what() << '\n';
+		}
+		catch (...) {
+			std::cerr << "[ASIOServerClient] error handler threw (unknown exception)\n";
 		}
 	}
 	return ret;
 }
 bool TCPServer::onConnect(ConnectionPtr connection) {
-	std::shared_lock lock(handlerGuard);
-	for (const auto& callback : callbacks.onConnect) {
-		if (!callback(connection)) {
-			return false;
+	std::vector<std::function<bool(ConnectionPtr)>> handlers;
+	{
+		std::shared_lock lock(handlerGuard);
+		handlers = callbacks.onConnect;
+	}
+	for (const auto& callback : handlers) {
+		try {
+			if (!callback(connection)) {
+				return false;
+			}
+		}
+		catch (const std::exception& e) {
+			onError(std::make_error_code(std::errc::operation_not_supported), std::string("connect handler threw: ") + e.what(), connection);
+		}
+		catch (...) {
+			onError(std::make_error_code(std::errc::operation_not_supported), "connect handler threw (unknown exception)", connection);
 		}
 	}
 	return true;
 }
 void TCPServer::onDisconnect(ConnectionPtr connection) {
 	leave(connection);
-	std::shared_lock lock(handlerGuard);
-	for (const auto& callback : callbacks.onDisconnect) {
-		callback(connection);
+	std::vector<std::function<void(ConnectionPtr)>> handlers;
+	{
+		std::shared_lock lock(handlerGuard);
+		handlers = callbacks.onDisconnect;
+	}
+	for (const auto& callback : handlers) {
+		try {
+			callback(connection);
+		}
+		catch (const std::exception& e) {
+			onError(std::make_error_code(std::errc::operation_not_supported), std::string("disconnect handler threw: ") + e.what(), connection);
+		}
+		catch (...) {
+			onError(std::make_error_code(std::errc::operation_not_supported), "disconnect handler threw (unknown exception)", connection);
+		}
 	}
 }
 
@@ -249,7 +238,7 @@ void TCPServer::do_accept() {
 						return;
 					}
 				}
-				ConnectionPtr conn = connectionFactory->create(std::move(socket), context, ip, realIP);
+				ConnectionPtr conn = connectionFactory->create(std::move(socket), context_, ip, realIP);
 				conn->onErrorCb = [this, conn](std::error_code ec, std::string_view message) {this->onError(ec, message, conn); };
 				conn->onDisconnectCb = [this, conn]() {this->onDisconnect(conn); };
 				bool allowed = join(conn);
@@ -272,39 +261,21 @@ void TCPServer::do_accept() {
 
 
 
-// Self-owning mode: mirrors TCPServer (own io_context + thread pool started
-// by the constructor, since a UDP server has no separate start() phase).
-UDPServer::UDPServer(const asio::ip::address& ip_, unsigned short port_, std::size_t threads_)
-	: ip(ip_), port(port_), endpoint(ip_, port_), recvBuffer(65535),
-	  ownedContext(std::make_unique<asio::io_context>()), context(*ownedContext),
-	  socket(context, endpoint), workGuard(asio::make_work_guard(context)), threads(threads_) {
-	for (size_t i = 0; i < threads; i++)
-	{
-		threadPool.emplace_back([this]() {
-			try {
-				context.run();
-			}
-			catch (const std::exception& ec)
-			{
-				std::cerr << ec.what(); //TBD
-			}
-			});
-	}
-	start_receive();
-}
-// Shared mode: the caller owns the io_context; we only attach to it.
+// Attaches to a caller-owned io_context (normally from a ThreadPool). A UDP
+// server has no separate start() phase: receiving begins as soon as it is
+// constructed. The server never runs, stops or joins the context.
 UDPServer::UDPServer(asio::io_context& io_context_, const asio::ip::address& ip_, unsigned short port_)
 	: ip(ip_), port(port_), endpoint(ip_, port_), recvBuffer(65535),
-	  context(io_context_), socket(context, endpoint) {
+	  context_(io_context_), socket(context_, endpoint) {
 	start_receive();
 }
 UDPServer::~UDPServer() {
 	stop();
 }
 void UDPServer::stop() {
-	if (context.stopped()) {
-		// The io_context is no longer running (shared-mode caller already
-		// stopped it): no handler can fire or be running, so close directly.
+	if (context_.stopped()) {
+		// The io_context is no longer running (the caller already stopped
+		// it): no handler can fire or be running, so close directly.
 		std::error_code ec;
 		socket.close(ec);
 	}
@@ -312,21 +283,12 @@ void UDPServer::stop() {
 		// Close synchronously on the context so that, once this returns, no
 		// pending receive handler can still reference us.
 		std::promise<void> shutdownDone;
-		asio::dispatch(context, [this, &shutdownDone] {
+		asio::dispatch(context_, [this, &shutdownDone] {
 			std::error_code ec;
 			socket.close(ec); // completes pending receives with operation_aborted
 			shutdownDone.set_value();
 			});
 		shutdownDone.get_future().wait();
-	}
-	if (ownedContext) {
-		// Self-owning mode only: never stop/join a caller-owned context.
-		context.stop();
-		for (auto& t : threadPool) {
-			if (t.joinable()) {
-				t.join();
-			}
-		}
 	}
 }
 void UDPServer::send(const asio::ip::udp::endpoint& to, std::vector<std::uint8_t> data) {
@@ -336,7 +298,7 @@ void UDPServer::send(const asio::ip::udp::endpoint& to, std::vector<std::uint8_t
 	// operation. (The previous implementation built a buffer over the caller's
 	// vector and then moved that same vector into the handler capture,
 	// dangling the buffer — undefined behavior.)
-	asio::post(context, [this, to, payload = std::make_shared<std::vector<std::uint8_t>>(std::move(data))]() {
+	asio::post(context_, [this, to, payload = std::make_shared<std::vector<std::uint8_t>>(std::move(data))]() {
 		socket.async_send_to(asio::buffer(*payload), to, [payload](std::error_code /*ec*/, std::size_t /*bytes_sent*/) {
 			// `payload` is released here, after the operation has completed.
 			});
@@ -358,11 +320,26 @@ void UDPServer::start_receive() {
 			if (!ec && bytes_recvd > 0) {
 				std::vector<std::uint8_t> data(recvBuffer.begin(), recvBuffer.begin() + bytes_recvd);
 				asio::ip::udp::endpoint endpoint = remoteEndpoint;
-				std::shared_lock lock(handlerGuard);
-				for (auto& handler : dataHandlers)
+				// Copy the handler list under the lock, then invoke outside
+				// of it; a throwing handler is contained and reported (UDP
+				// has no error-callback channel, so stderr is the fallback).
+				std::vector<std::function<void(UDPServer&, const asio::ip::udp::endpoint&, const std::vector<std::uint8_t>&)>> handlers;
 				{
-					asio::post(context,[this, handler, endpoint, data] {
-						handler(*this, endpoint, data);
+					std::shared_lock lock(handlerGuard);
+					handlers = dataHandlers;
+				}
+				for (const auto& handler : handlers)
+				{
+					asio::post(context_, [this, handler, endpoint, data] {
+						try {
+							handler(*this, endpoint, data);
+						}
+						catch (const std::exception& e) {
+							std::cerr << "[ASIOServerClient] UDP data handler threw: " << e.what() << '\n';
+						}
+						catch (...) {
+							std::cerr << "[ASIOServerClient] UDP data handler threw (unknown exception)\n";
+						}
 						});
 
 				}

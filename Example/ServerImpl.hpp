@@ -81,7 +81,7 @@ class Server : public TCPServer
 {
 
 public:
-    Server(const asio::ip::address& ip_, unsigned short port_, std::size_t threads = 1, bool useProxy = false);
+    Server(asio::io_context& io_context, const asio::ip::address& ip_, unsigned short port_, bool useProxy = false);
     bool onError(std::error_code ec, std::string_view message, UserConnectionP connection, asio::ip::tcp::socket* socket);
     bool onConnect(UserConnectionP connection);
     void onDisconnect(UserConnectionP connection);
