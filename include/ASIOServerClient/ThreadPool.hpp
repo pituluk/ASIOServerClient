@@ -54,8 +54,18 @@ public:
 		if (threads == 0) {
 			throw std::invalid_argument("ThreadPool: thread count must be greater than zero");
 		}
+		// Sanity cap to prevent accidental OOM from excessive thread counts.
+		// hardware_concurrency() returns 0 if undetectable; cap at 256 as absolute max.
+		const std::size_t max_threads = std::max<std::size_t>(std::thread::hardware_concurrency() * 2, 256);
+		if (threads > max_threads) {
+			throw std::invalid_argument("ThreadPool: thread count exceeds sanity limit (" + std::to_string(max_threads) + ")");
+		}
 		for (std::size_t i = 0; i < threads_; ++i) {
 			workers_.emplace_back([this] { runLoop(); });
+		}
+		// Record worker thread IDs for runtime check in stop().
+		for (auto& w : workers_) {
+			workerIds_.push_back(w.get_id());
 		}
 	}
 	~ThreadPool() { stop(); }
@@ -74,14 +84,25 @@ public:
 	// Installs the sink for exceptions that escape io_context::run() (see the
 	// class documentation). May be called from any thread; the handler itself
 	// runs on a pool thread.
+	// IMPORTANT: The error handler MUST NOT throw. If it throws, the exception
+	// is caught and swallowed to prevent std::terminate (the pool has no
+	// mechanism to propagate it further).
 	void setErrorHandler(std::function<void(std::exception_ptr)> handler) noexcept {
 		std::lock_guard<std::mutex> lock(errorGuard_);
 		errorHandler_ = std::move(handler);
 	}
 
 	// Releases the work guard, stops the context and joins the worker
-	// threads. Idempotent. Must not be called from a pool thread.
+	// threads. Idempotent. Must not be called from a pool thread (would deadlock).
 	void stop() noexcept {
+		// Runtime check: calling stop() from a pool thread would deadlock
+		// because we join our own worker threads.
+		const std::thread::id thisId = std::this_thread::get_id();
+		for (auto id : workerIds_) {
+			if (id == thisId) {
+				throw std::logic_error("ThreadPool::stop() called from a pool thread; this would deadlock");
+			}
+		}
 		{
 			std::lock_guard<std::mutex> lock(stopGuard_);
 			if (stopped_) {
@@ -121,6 +142,7 @@ private:
 	asio::io_context context_;
 	asio::executor_work_guard<asio::io_context::executor_type> workGuard_;
 	std::vector<std::thread> workers_;
+	std::vector<std::thread::id> workerIds_;
 	std::size_t threads_ = 0;
 	std::function<void(std::exception_ptr)> errorHandler_;
 	std::mutex errorGuard_;

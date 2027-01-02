@@ -34,7 +34,7 @@ enum class proxyHeaderParseStatus {
 
 enum class ProtocolType { TCP = 1, UDP = 2 };
 enum class FamilyType { IPv4 = 1, IPv6 = 2 };
-//todo: implement ipv6, udpserver
+// TODO: Implement IPv6 support in proxyHeader (currently IPv4 only).
 class proxyHeader {
 private:
 	static constexpr std::array<unsigned char, 12> expectedSignature = { 0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A };
@@ -73,19 +73,25 @@ public:
 	virtual void disconnect() = 0;
 	virtual void shutdown() = 0;
 	virtual void onError(std::error_code ec, std::string_view message) {
-		onErrorCb(ec, message);
+		// onErrorCb may be null (default-constructed). If null, the error is silently ignored.
+		// TCPServer sets onErrorCb to route errors to its error handlers.
+		if (onErrorCb) onErrorCb(ec, message);
 	}
 	virtual void onData(const std::vector<std::uint8_t>& data) { return; }
 protected:
+	// Set by TCPServer to route errors to server's error handlers. May be null.
 	std::function<void(std::error_code ec, std::string_view message)> onErrorCb;
+	// Set by TCPServer to route data to server's data handlers. May be null.
+	std::function<void(const std::vector<std::uint8_t>&)> onDataCb;
+	// Set by TCPServer to notify of disconnect. May be null.
 	std::function<void()> onDisconnectCb;
 	friend class TCPServer;
 };
 template<typename Stream>
 class BaseConnection : public IConnection {
 public:
-	BaseConnection(Stream stream_, asio::io_context& io_context, asio::ip::address ip_, asio::ip::address realIP_)
-		: ip(ip_), realIP(realIP_), strand(io_context), read_buffer(65535), stream(std::move(stream_)) {
+	BaseConnection(Stream stream_, asio::io_context& io_context, asio::ip::address ip_, asio::ip::address realIP_, std::size_t readBufferSize = 65535)
+		: ip(ip_), realIP(realIP_), strand(io_context), read_buffer(readBufferSize), stream(std::move(stream_)) {
 	}
 
 	asio::ip::address ip;
@@ -142,6 +148,10 @@ public:
 	{
 		using ReturnT = std::invoke_result_t<Func>;
 
+		// Returns a future that will hold either the result of `func()` or an exception.
+		// NOTE: If the returned future is destroyed without calling .get()/.wait(),
+		// any exception thrown by `func()` (or by the timer) is SILENTLY DISCARDED.
+		// Callers MUST consume the future to observe errors.
 		return asio::co_spawn(
 			strand.context(),
 			asio::bind_executor(strand,
@@ -182,7 +192,28 @@ private:
 				[this, self](const std::error_code& ec, std::size_t length) {
 					if (!ec && length > 0) {
 						std::vector<std::uint8_t> data(this->read_buffer.begin(), this->read_buffer.begin() + length);
-						this->onData(std::move(data));
+						// Call virtual onData (for derived classes) AND the callback (for server routing).
+						// Wrap in try/catch: user overrides must not escape into io_context::run().
+						try {
+							this->onData(data);
+						}
+						catch (const std::exception& e) {
+							if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), std::string("onData threw: ") + e.what());
+						}
+						catch (...) {
+							if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), "onData threw (unknown exception)");
+						}
+						if (this->onDataCb) {
+							try {
+								this->onDataCb(data);
+							}
+							catch (const std::exception& e) {
+								if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), std::string("onDataCb threw: ") + e.what());
+							}
+							catch (...) {
+								if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), "onDataCb threw (unknown exception)");
+							}
+						}
 						this->do_read();
 					}
 					else if (ec != asio::error::operation_aborted) {
@@ -207,7 +238,16 @@ private:
 						}
 					}
 					else {
-						this->onError(ec, "Write failed");
+						// Wrap virtual onError in try/catch: user overrides must not escape into io_context::run().
+						try {
+							this->onError(ec, "Write failed");
+						}
+						catch (const std::exception& e) {
+							if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), std::string("onError threw: ") + e.what());
+						}
+						catch (...) {
+							if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), "onError threw (unknown exception)");
+						}
 						this->disconnect();
 					}
 				}));
@@ -217,8 +257,8 @@ private:
 class TCPConnection : public BaseConnection<asio::ip::tcp::socket> {
 public:
 	using Base = BaseConnection<asio::ip::tcp::socket>;
-	TCPConnection(asio::ip::tcp::socket socket_, asio::io_context& io_context, asio::ip::address ip_, asio::ip::address realIP_)
-		: Base(std::move(socket_), io_context, ip_, realIP_) {
+	TCPConnection(asio::ip::tcp::socket socket_, asio::io_context& io_context, asio::ip::address ip_, asio::ip::address realIP_, std::size_t readBufferSize)
+		: Base(std::move(socket_), io_context, ip_, realIP_, readBufferSize) {
 	}
 };
 
@@ -226,9 +266,9 @@ public:
 class SSLConnection : public BaseConnection<asio::ssl::stream<asio::ip::tcp::socket>> {
 public:
 	SSLConnection(asio::ip::tcp::socket socket_, asio::io_context& io_context,
-		asio::ssl::context& ssl_context, asio::ip::address ip_, asio::ip::address realIP_)
+		asio::ssl::context& ssl_context, asio::ip::address ip_, asio::ip::address realIP_, std::size_t readBufferSize)
 		: BaseConnection(asio::ssl::stream<asio::ip::tcp::socket>(std::move(socket_), ssl_context),
-			io_context, ip_, realIP_) {
+			io_context, ip_, realIP_, readBufferSize) {
 	}
 	//If you inherit make sure to call start of the class you inherited from.
 	void start() override {
@@ -239,7 +279,16 @@ public:
 					this->BaseConnection::start();  // proceed to do_read()
 				}
 				else {
-					this->onError(ec, "<SSLConnection::start> SSL Handshake failed");
+					// Wrap virtual onError in try/catch: user overrides must not escape into io_context::run().
+					try {
+						this->onError(ec, "<SSLConnection::start> SSL Handshake failed");
+					}
+					catch (const std::exception& e) {
+						if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), std::string("onError threw: ") + e.what());
+					}
+					catch (...) {
+						if (this->onErrorCb) this->onErrorCb(std::make_error_code(std::errc::operation_not_supported), "onError threw (unknown exception)");
+					}
 					this->disconnect();
 				}
 				}));
@@ -252,29 +301,36 @@ public:
 class ConnectionFactory {
 public:
 	virtual ~ConnectionFactory() = default;
-	virtual std::shared_ptr<IConnection> create(asio::ip::tcp::socket socket, asio::io_context& io_context, asio::ip::address ip, asio::ip::address realIP)
+	// readBufferSize: per-connection read buffer size (default 65535).
+	virtual std::shared_ptr<IConnection> create(asio::ip::tcp::socket socket, asio::io_context& io_context, asio::ip::address ip, asio::ip::address realIP, std::size_t readBufferSize)
 	{
-		return std::make_shared<TCPConnection>(std::move(socket), io_context, ip, realIP);
+		return std::make_shared<TCPConnection>(std::move(socket), io_context, ip, realIP, readBufferSize);
 	};
 };
 #ifdef ASIOSERVERCLIENT_HAVE_OPENSSL
 struct SSLInitContext
 {
-	SSLInitContext(const std::vector<std::uint8_t>& chain_file, const std::vector<std::uint8_t>& private_key_file, const std::vector<std::vector<std::uint8_t>>& ca_file, asio::ssl::context::file_format file_format = asio::ssl::context::pem, asio::ssl::context::method ssl_method = asio::ssl::context::tlsv12_server)
-		: chain_file(chain_file), private_key_file(private_key_file), ca_file(ca_file), ssl_method(ssl_method), file_format(file_format)
+	// Stores certificate/key data by VALUE to avoid dangling references when
+	// caller passes temporaries. The SSLConnectionFactory copies this data into
+	// its asio::ssl::context during construction.
+	SSLInitContext(std::vector<std::uint8_t> chain_file_, std::vector<std::uint8_t> private_key_file_, std::vector<std::vector<std::uint8_t>> ca_file_, asio::ssl::context::file_format file_format_ = asio::ssl::context::pem, asio::ssl::context::method ssl_method_ = asio::ssl::context::tlsv12_server)
+		: chain_file(std::move(chain_file_)), private_key_file(std::move(private_key_file_)), ca_file(std::move(ca_file_)), ssl_method(ssl_method_), file_format(file_format_)
 	{
-		assert(chain_file.size() > 0);
-		assert(private_key_file.size() > 0);
+		assert(!chain_file.empty());
+		assert(!private_key_file.empty());
 	}
 	const asio::ssl::context::method ssl_method;
-	const std::vector<std::uint8_t>& chain_file;
-	const std::vector<std::uint8_t>& private_key_file;
-	const std::vector<std::vector<std::uint8_t>>& ca_file;
+	const std::vector<std::uint8_t> chain_file;
+	const std::vector<std::uint8_t> private_key_file;
+	const std::vector<std::vector<std::uint8_t>> ca_file;
 	const asio::ssl::context::file_format file_format;
 };
 class SSLConnectionFactory : public ConnectionFactory {
 public:
-	SSLConnectionFactory(SSLInitContext sslData) : ssl_ctx(sslData.ssl_method)
+	// Takes SSLInitContext by value (moves the certificate/key data into the factory).
+	// The asio::ssl::context copies the data internally, so SSLInitContext can be
+	// destroyed after construction.
+	explicit SSLConnectionFactory(SSLInitContext sslData) : ssl_ctx(sslData.ssl_method)
 	{
 		ssl_ctx.use_certificate_chain(asio::buffer(sslData.chain_file));
 		ssl_ctx.use_private_key(asio::buffer(sslData.private_key_file), sslData.file_format);
@@ -289,9 +345,9 @@ public:
 		ssl_ctx.set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
 	}
 	virtual ~SSLConnectionFactory() = default;
-	std::shared_ptr<IConnection> create(asio::ip::tcp::socket socket, asio::io_context& io_context, asio::ip::address ip, asio::ip::address realIP) override
+	std::shared_ptr<IConnection> create(asio::ip::tcp::socket socket, asio::io_context& io_context, asio::ip::address ip, asio::ip::address realIP, std::size_t readBufferSize) override
 	{
-		return std::make_shared<SSLConnection>(std::move(socket), io_context, ssl_ctx, ip, realIP);
+		return std::make_shared<SSLConnection>(std::move(socket), io_context, ssl_ctx, ip, realIP, readBufferSize);
 	};
 protected:
 	asio::ssl::context ssl_ctx;
@@ -330,6 +386,10 @@ struct TCPServerConfig {
 	std::unique_ptr<ConnectionFactory> factory;
 	// Read a PROXY protocol v2 header from each accepted socket before use.
 	bool useProxyProtocol = false;
+	// Per-connection read buffer size (default 65535). Larger buffers reduce
+	// syscall overhead for high-throughput connections; smaller buffers save
+	// memory for many idle connections.
+	std::size_t readBufferSize = 65535;
 };
 
 class TCPServer {
@@ -367,9 +427,11 @@ public:
 	// public `connections` member / `conGuard` locking).
 	std::vector<ConnectionPtr> getConnections();
 
-	std::atomic<bool> running = false;
-	asio::ip::address ip;
-	unsigned short port;
+	// True while the server is accepting connections (set by start(), cleared by stop()).
+	bool isRunning() const { return running.load(); }
+
+	const asio::ip::address ip;
+	const unsigned short port;
 	const asio::ip::tcp::endpoint endpoint;
 private:
 	bool onError(std::error_code ec, std::string_view message, ConnectionPtr connection = nullptr, asio::ip::tcp::socket* socket = nullptr);
@@ -383,8 +445,10 @@ private:
 	asio::io_context::strand serverStrand;
 	asio::ip::tcp::acceptor acceptor;
 	bool proxied = false;
-	std::recursive_mutex conGuard;
+	std::mutex conGuard;
 	std::vector<ConnectionPtr> connections;
+	std::atomic<bool> running = false;
+	std::size_t readBufferSize_ = 65535;
 };
 
 // UDP
@@ -392,44 +456,53 @@ private:
 
 class UDPServer {
 	// See the threading / lifetime model documented above TCPServer; it
-	// applies identically here. Unlike TCPServer there is no start(): a UDP
-	// "server" is connectionless and begins receiving as soon as it is
-	// constructed; use stop() to shut it down.
+	// applies identically here. A UDP "server" is connectionless and begins
+	// receiving after start() is called; use stop() to shut it down.
 public:
 	// Attaches to a caller-owned io_context (see the threading model above).
 	UDPServer(asio::io_context& io_context_, const asio::ip::address& ip_, unsigned short port_);
 	UDPServer(const UDPServer&) = delete;
 	UDPServer& operator=(const UDPServer&) = delete;
 	~UDPServer();
+	// Schedules the first async_receive on the given context. Does not run the
+	// context; see the threading model above. Idempotent.
+	void start();
 	// Closes the socket (pending receives complete with operation_aborted and
 	// are not re-armed). Never touches the caller's io_context. Idempotent.
 	void stop();
+	// True while the server is receiving (set by start(), cleared by stop()).
+	bool isRunning() const { return running.load(); }
 	// Takes ownership of the payload (by value) and is safe to call from any
 	// thread: the send is posted onto the server's io_context and the buffer
-	// is kept alive by the completion handler. (The previous signature took a
-	// non-const lvalue reference that was moved out from under the pending
-	// buffer - undefined behavior.)
+	// is kept alive by the completion handler.
 	void send(const asio::ip::udp::endpoint& to, std::vector<std::uint8_t> data);
-	// Renamed from addHandler() for symmetry with TCPServer's addXHandler()
-	// naming.
 	void addDataHandler(std::function<void(UDPServer&, const asio::ip::udp::endpoint&, const std::vector<std::uint8_t>&)> handler);
+	// Error handler for UDP operations (send/receive errors). Mirrors TCPServer.
+	void addErrorHandler(std::function<void(std::error_code, std::string_view)> handler);
 
 	// Read access to the io_context in use; mirrors TCPServer::getIoContext().
 	asio::io_context& getIoContext() { return context_; }
 
-	asio::ip::address ip;
-	unsigned short port;
+	const asio::ip::address ip;
+	const unsigned short port;
 	const asio::ip::udp::endpoint endpoint;
 
 private:
 	void start_receive();
+	void onError(std::error_code ec, std::string_view message);
 	std::shared_mutex handlerGuard;
 	std::vector<std::function<void(UDPServer&, const asio::ip::udp::endpoint&, const std::vector<std::uint8_t>&)>> dataHandlers;
+	std::vector<std::function<void(std::error_code, std::string_view)>> errorHandlers;
 	std::vector<std::uint8_t> recvBuffer;
 	asio::io_context& context_;
 	asio::ip::udp::socket socket;
 	asio::ip::udp::endpoint remoteEndpoint;
+	std::atomic<bool> running = false;
 
+	// Lifetime token for pending async operations (send/receive). Each posted
+	// handler captures a weak_ptr to this token; if the server is destroyed,
+	// the token is released and handlers exit early without accessing `this`.
+	std::shared_ptr<std::atomic<bool>> aliveToken_;
 };
 
 #endif // ASIOSERVERCLIENT_SERVER_HPP

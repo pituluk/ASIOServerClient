@@ -10,7 +10,7 @@
 #    OpenSSL::SSL/OpenSSL::Crypto and defines ASIOSERVERCLIENT_HAVE_OPENSSL.
 
 cmake_minimum_required(VERSION 3.16)
-project(ASIOServerClient VERSION 2.0.0 LANGUAGES CXX)
+project(ASIOServerClient VERSION 3.0.0 LANGUAGES CXX)
 
 option(BUILD_EXAMPLE "Build example client" OFF)
 option(ASIOSERVERCLIENT_ENABLE_SSL "Enable SSL support" ON)
@@ -20,10 +20,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(FetchContent)
+# Pinned to ASIO 1.28.1 (released 2024-01-12). Update GIT_TAG when upgrading.
+# ASIO is header-only; upstream ships no CMake target, so we consume its include directory.
 FetchContent_Declare(
   asio
   GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
-  GIT_TAG        master
+  GIT_TAG        asio-1-28-1
 )
 FetchContent_MakeAvailable(asio)
 
